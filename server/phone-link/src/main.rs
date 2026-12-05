@@ -637,8 +637,9 @@ async fn bring_up(adapter: &mut AdapterHandle, rsd: &RsdHandshake, flowing: &Ato
     let port = rsd.services.get(&*Hid::rsd_service_name()).ok_or(IdeviceError::ServiceNotFound)?.port;
     let connect = async { Hid::from_stream(Box::new(adapter.connect(port).await?)).await };
     let mut hid = timeout(STEP, connect).await.map_err(|_| IdeviceError::Timeout)??;
-    // The phone answers the list once it has made this connection's devices.
-    let _ = timeout(STEP, hid.list_connected_services()).await;
+    // The phone answers the list once it has made this connection's devices. An answer that comes too late would be
+    // read as the answer to the list after the last release, so without one touch stays off.
+    timeout(STEP, hid.list_connected_services()).await.map_err(|_| IdeviceError::Timeout)??;
     hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, 65535, 65535, None).await?;
     sleep(Duration::from_millis(300)).await;
     let waited = Instant::now();

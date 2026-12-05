@@ -26,8 +26,9 @@ export const PICKER_SOCKET = path.join(STATE_DIR, "picker.sock");
 // the plain file, which never names a phone. Deleting the signed file takes the phone, and all
 // device tools, from the former.
 // shortcut: this steers the tools, it isn't a wall. An agent can name another device in a tool
-// call, and one with a shell can run Xcode's own tools on any paired phone; neither needs this
-// plugin. Give agents a policy file (AGENT_DEVICE_DAEMON_POLICY) if they must be held to one device.
+// call, and one with a shell can run Xcode's own tools on any paired phone, or this plugin's
+// phone-link helper, which touches an iOS 27 phone without a team; none of that goes through this
+// gate. Give agents a policy file (AGENT_DEVICE_DAEMON_POLICY) if they must be held to one device.
 const configFile = (workspaceId: string, signer = "") =>
   path.join(CONFIG_DIR, `${workspaceId.replace(/[^A-Za-z0-9_-]/g, "_")}${signer && `.${signer}`}.json`);
 
