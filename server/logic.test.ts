@@ -1,21 +1,24 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { before, test } from "node:test";
 import { gesture, type Device } from "../shared/contracts";
 import { latestWins } from "../shared/latest";
 import { splitDevices } from "../shared/select";
+import { stampOf } from "./stamp";
 
 // state.ts picks its file from PASEO_HOME at import time: point it at a throwaway folder first
 let state: typeof import("./state");
 let phone: typeof import("./phone");
+let link: typeof import("./phone-link");
 before(async () => {
   process.env.PASEO_HOME = mkdtempSync(path.join(os.tmpdir(), "devices-test-"));
   // phone.ts finds the plugin directory through the daemon config
   const plugin = { path: path.join(import.meta.dirname, "..") };
   writeFileSync(path.join(process.env.PASEO_HOME, "config.json"), JSON.stringify({ plugins: { x: plugin } }));
   phone = await import("./phone");
+  link = await import("./phone-link");
   state = await import("./state");
   await state.loadState();
 });
@@ -250,6 +253,72 @@ test("frames() joins split chunks, splits joined ones and drops an oversize mess
   );
   const huge = Buffer.from([0, 0xff, 0xff, 0xff, 0xff, 1]);
   assert.deepEqual(phone.frames(huge), { messages: [], rest: Buffer.alloc(0) });
+});
+
+test("iPhones on iOS 27+ with Developer Mode use phone-link; older, unknown, iPads and Developer Mode off keep the cable path", () => {
+  const versions = ["27.0.1", "27.2", "28.0", "26.4", "17.5.1", "", undefined, "x"];
+  assert.deepEqual(
+    versions.map((v) => phone.usesLink("iPhone", v, "enabled")),
+    [true, true, true, false, false, false, false, false],
+  );
+  assert.equal(phone.usesLink("iPad", "27.1", "enabled"), false);
+  assert.equal(phone.usesLink("iPhone", "27.1", "disabled"), false); // Developer Mode off: today's view
+  assert.equal(phone.usesLink("iPhone", "27.1", undefined), false);
+});
+
+test("packet() is the inverse of frames()", () => {
+  const sent = Buffer.concat([phone.packet(6, Buffer.from([1, 2, 3])), phone.packet(1, "stop")]);
+  const { messages, rest } = phone.frames(sent);
+  assert.deepEqual(
+    messages.map((m) => [m.type, m.payload.toString("hex")]),
+    [
+      [6, "010203"],
+      [1, Buffer.from("stop").toString("hex")],
+    ],
+  );
+  assert.equal(rest.length, 0);
+});
+
+test("mobdev: the hosts of Wi-Fi phones come out of a dns-sd zone listing, and nothing else does", () => {
+  const name = "02:00:00:00:00:01@fe80::1-supportsRP-26._apple-mobdev2._tcp";
+  const zone = [
+    "_apple-mobdev2._tcp                             PTR     " + name,
+    name + " SRV     0 0 32498 Test-iPhone.local. ; Replace with unicast FQDN of target host",
+    name + ' TXT     "identifier=00000000" "authTag=AAAAAAAAAAA="',
+    "other._apple-mobdev2._tcp SRV     0 0 32498 Test-iPhone-2.local. ; Replace",
+    "again._apple-mobdev2._tcp SRV     0 0 32498 Test-iPhone.local. ; Replace",
+    "evil._apple-mobdev2._tcp SRV     0 0 1 -rf;rm.local. ; Replace",
+    "far._apple-mobdev2._tcp SRV     0 0 1 example.com. ; Replace",
+  ].join("\n");
+  assert.deepEqual(link.mobdev(zone), ["Test-iPhone.local", "Test-iPhone-2.local"]);
+});
+
+test("linkLine: phases map to down/move/up and bad coordinates are clamped", () => {
+  const t = (phase: "begin" | "move" | "end", x: number, y: number) => link.linkLine({ phase, x, y });
+  assert.equal(t("begin", 0.5, 0.25), "down 0.5000 0.2500\n");
+  assert.equal(t("move", -1, 7), "move 0.0000 1.0000\n");
+  assert.equal(t("end", Number.NaN, 1), "up 0.0000 1.0000\n");
+});
+
+test("released: only a helper that exited 0 left no finger down, after a picture if it was owed a lift", () => {
+  assert.equal(link.released(0, 3, true), true);
+  // a click on a view that never showed a picture: nothing was owed, and it ended cleanly
+  assert.equal(link.released(0, 0, false), true);
+  // 3: a finger may be down; null: killed; 0 without a picture: the lift it was owed was never played
+  for (const [code, pictures, owed] of [
+    [3, 3, false],
+    [null, 3, false],
+    [101, 3, true],
+    [0, 0, true],
+  ] as const)
+    assert.equal(link.released(code, pictures, owed), false, `${code} ${pictures} ${owed}`);
+});
+
+test("the prebuilt phone-link helper was built from the sources next to it", async () => {
+  const crate = path.join(import.meta.dirname, "phone-link");
+  // fails after a Rust edit until `npm run build:link` ran: users would get "isn't built" otherwise
+  assert.equal(readFileSync(path.join(crate, "bin", "phone-link.stamp"), "utf8"), await stampOf(crate));
+  assert.ok(statSync(path.join(crate, "bin", "phone-link")).mode & 0o111, "the helper is executable");
 });
 
 test("gesture: a still finger taps or long-presses, a moved one swipes", () => {

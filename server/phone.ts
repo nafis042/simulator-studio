@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -8,11 +8,13 @@ import path from "node:path";
 import { LONG_PRESS_MS, type Device } from "../shared/contracts";
 import { run, sleep } from "./exec";
 import { NODE, NODE_ENV, PLUGIN_DIR, dependencyFile } from "./paths";
+import { lift, startLink, usbmuxd } from "./phone-link";
 import { STATE_DIR, holderOf, sessionName } from "./state";
 
 // A physical iPhone/iPad over a cable. The screen comes from a small helper app (phone-capture.swift)
 // that sends JPEG frames over a Unix socket in an owner-only temp folder; touch goes through
 // agent-device, which installs its runner app on the phone and takes about a second per action.
+// An iPhone on iOS 27+ with Developer Mode on takes the live route in phone-link.ts instead.
 
 const AGENT_DEVICE = dependencyFile("agent-device", "bin/agent-device.mjs");
 const SOURCE = path.join(PLUGIN_DIR, "server", "phone-capture.swift");
@@ -22,11 +24,22 @@ const MAX_MESSAGE = 32 * 1024 * 1024;
 type Listed = Omit<Device, "owned" | "agentTools" | "error">;
 interface CoreDevice {
   hardwareProperties: { udid: string; reality: string; deviceType: string; marketingName: string };
-  deviceProperties: { name: string };
-  connectionProperties: { tunnelState: string; transportType: string };
+  deviceProperties: { name: string; osVersionNumber?: string; developerModeStatus?: string };
+  connectionProperties: { tunnelState: string; transportType?: string; pairingState?: string };
 }
 
-const phones = new Map<string, { name: string; wired: boolean }>();
+/**
+ * Whether a phone takes the live route (phone-link.ts) instead of the cable capture.
+ * shortcut: iPhones only; let iPads in once one on iPadOS 27 was tried
+ */
+export const usesLink = (
+  deviceType: string,
+  osVersion: string | undefined,
+  developerMode: string | undefined,
+) => deviceType === "iPhone" && developerMode === "enabled" && Number.parseInt(osVersion ?? "", 10) >= 27;
+
+// ios27: takes the live route; reachable: devicectl has a tunnel to it
+export const phones = new Map<string, { name: string; wired: boolean; ios27: boolean; reachable: boolean }>();
 let listed = { at: 0, list: [] as Listed[] };
 
 // shortcut: devicectl marks these JSON keys deprecated; move to its `properties` when they go
@@ -34,6 +47,14 @@ export async function listPhones(): Promise<Listed[]> {
   try {
     const json = await run("xcrun", ["devicectl", "list", "devices", "--timeout", "6", "--json-output", "-"]);
     const { devices } = (JSON.parse(json) as { result: { devices: CoreDevice[] } }).result;
+    const live = (d: CoreDevice) =>
+      usesLink(
+        d.hardwareProperties?.deviceType,
+        d.deviceProperties?.osVersionNumber,
+        d.deviceProperties?.developerModeStatus,
+      );
+    // a cabled phone devicectl hasn't reached yet is still on for the live route: usbmuxd knows
+    const mux = devices.some(live) ? await usbmuxd() : undefined;
     const list = devices
       .filter(
         (d) =>
@@ -45,9 +66,12 @@ export async function listPhones(): Promise<Listed[]> {
       )
       .map((d): Listed => {
         const { udid, marketingName } = d.hardwareProperties;
-        const wired = d.connectionProperties.transportType === "wired";
-        const on = d.connectionProperties.tunnelState === "connected";
-        phones.set(udid, { name: d.deviceProperties.name, wired });
+        const ios27 = live(d);
+        const usb = ios27 && mux?.some((m) => m.udid === udid && m.usb) === true;
+        const wired = d.connectionProperties.transportType === "wired" || usb;
+        const reachable = d.connectionProperties.tunnelState === "connected";
+        const on = reachable || (d.connectionProperties.pairingState === "paired" && usb);
+        phones.set(udid, { name: d.deviceProperties.name, wired, ios27, reachable });
         // no "iOS x.y" here: shared/select.ts reads versions from simulators' detail
         return {
           id: `ios:${udid}`,
@@ -56,6 +80,7 @@ export async function listPhones(): Promise<Listed[]> {
           detail: on ? `${marketingName} · ${wired ? "USB" : "Wi-Fi"}` : marketingName,
           state: on ? "booted" : "shutdown",
           kind: "physical",
+          ...(ios27 && { link: true }),
         };
       });
     listed = { at: Date.now(), list };
@@ -80,7 +105,7 @@ const PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 `;
 
 let building: Promise<string> | undefined;
-const captureApp = () => (building ??= build().finally(() => (building = undefined)));
+export const captureApp = () => (building ??= build().finally(() => (building = undefined)));
 
 async function build(): Promise<string> {
   try {
@@ -109,6 +134,14 @@ async function build(): Promise<string> {
 
 // --- wire format: [u8 type][u32 big-endian length][payload]; 0 frame, 1 fatal text, 2 recording done, 3 pid ---
 
+export function packet(type: number, payload: Buffer | string): Buffer {
+  const body = Buffer.from(payload);
+  const header = Buffer.alloc(5);
+  header[0] = type;
+  header.writeUInt32BE(body.length, 1);
+  return Buffer.concat([header, body]);
+}
+
 export function frames(buffer: Buffer): { messages: { type: number; payload: Buffer }[]; rest: Buffer } {
   const messages: { type: number; payload: Buffer }[] = [];
   let at = 0;
@@ -125,12 +158,16 @@ export function frames(buffer: Buffer): { messages: { type: number; payload: Buf
 
 // --- capture sessions: one helper per phone, alive while a panel watches or a recording runs ---
 
-interface Session {
+export interface Session {
   udid: string;
   dir: string;
   server: net.Server;
   conn?: net.Socket;
   pid?: number;
+  // the live route's helpers (phone-link.ts), and what phone-link said about its connection
+  link?: ChildProcess;
+  decoder?: ChildProcess;
+  info?: { usb: boolean; wifi: boolean };
   frame?: Buffer;
   seq: number;
   closed: boolean;
@@ -150,10 +187,11 @@ const failed = new Map<string, { error: Error; at: number }>();
 const finished = new Map<string, string | Error>();
 let stopped = false;
 
-const remember = (udid: string, error: Error) => failed.set(udid, { error, at: Date.now() });
+export const isStopped = () => stopped;
+export const remember = (udid: string, error: Error) => failed.set(udid, { error, at: Date.now() });
 
 // closes the session 5 s after the last panel and recording are gone
-function arm(s: Session): void {
+export function arm(s: Session): void {
   clearTimeout(s.idle);
   if (!s.watchers.size && !s.recording) s.idle = setTimeout(() => void close(s), 5_000);
 }
@@ -167,7 +205,7 @@ function endRecording(s: Session, result: string | Error): void {
   arm(s);
 }
 
-function onMessage(s: Session, { type, payload }: { type: number; payload: Buffer }): void {
+export function onMessage(s: Session, { type, payload }: { type: number; payload: Buffer }): void {
   if (type === 0) {
     s.frame = payload;
     s.seq++;
@@ -239,17 +277,19 @@ function session(udid: string): Promise<Session> {
   if (bad && Date.now() - bad.at < 10_000) return Promise.reject(bad.error);
   let existing = sessions.get(udid);
   if (!existing) {
-    existing = start(udid);
+    const live = phones.get(udid)?.ios27 === true;
+    existing = live ? startLink(udid) : start(udid);
     sessions.set(udid, existing);
     existing.catch((error: Error) => {
       sessions.delete(udid);
-      remember(udid, error);
+      // startLink recorded its own failure
+      if (!live) remember(udid, error);
     });
   }
   return existing;
 }
 
-async function close(s: Session): Promise<void> {
+export async function close(s: Session): Promise<void> {
   if (s.closed) return;
   s.closed = true;
   clearTimeout(s.idle);
@@ -257,6 +297,15 @@ async function close(s: Session): Promise<void> {
   s.watchers.forEach((watcher) => watcher());
   s.conn?.end();
   s.server.close();
+  // the live route's helpers quit when their stdin closes, phone-link after stopping its streams
+  for (const child of [s.link, s.decoder]) {
+    child?.stdin?.end();
+    if (child)
+      setTimeout(
+        () => child.exitCode === null && child.signalCode === null && child.kill("SIGKILL"),
+        5_000,
+      ).unref();
+  }
   // the helper quits when its socket closes; this is the backstop
   const { pid, conn } = s;
   if (pid)
@@ -307,6 +356,7 @@ export async function phoneWatch(
     report();
   });
   s.watchers.delete(report);
+  if (!s.watchers.size) lift(s);
   arm(s);
 }
 
@@ -315,6 +365,8 @@ export async function phoneWatch(
 export async function phoneRecord(udid: string): Promise<void> {
   const s = await session(udid);
   if (s.recording) return;
+  // shortcut: no recording on the live route yet; the decoder writes it once Task 4 lands
+  if (s.link) throw new Error("Recording isn't ready for this iPhone's live view yet");
   // a file of its own: the last take may still be on its way into the workspace
   s.file = path.join(s.dir, `r${++s.takes}.mp4`);
   s.conn?.write(`record ${s.file}\n`);
@@ -349,7 +401,7 @@ export async function phoneStopRecording(udid: string): Promise<string> {
 
 const busy = new Set<string>();
 const screens = new Map<string, { at: number; w: number; h: number }>();
-const devicectl = async <T>(udid: string, what: string) =>
+export const devicectl = async <T>(udid: string, what: string) =>
   (
     JSON.parse(
       await run("xcrun", ["devicectl", "device", "info", what, "--device", udid, "--json-output", "-"]),

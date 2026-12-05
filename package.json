@@ -10,7 +10,8 @@
   "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json",
-    "test": "tsx --test server/*.test.ts"
+    "test": "tsx --test server/*.test.ts",
+    "build:link": "tsx server/phone-link/build.ts"
   },
   "dependencies": {
     "@grpc/grpc-js": "^1.14.6",

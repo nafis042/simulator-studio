@@ -91,7 +91,9 @@ export function DevicePanel({ theme, layout, host, workspaceId }: PluginWorkspac
             onAdd={() => setPicking(true)}
             onAnnotate={fast ? () => setAnnotating(!annotating) : undefined}
           />
-          {phone ? <PhoneTouch theme={theme} hostId={host.id} team={team} /> : null}
+          {phone ? (
+            <PhoneTouch theme={theme} hostId={host.id} team={team} link={device.link === true} />
+          ) : null}
           {/* agents' runner on an iPhone is signed with the team given for touch */}
           {phone && !team ? null : <AgentTools theme={theme} hostId={host.id} device={device} />}
           {device.state === "booted" ? (
@@ -100,8 +102,8 @@ export function DevicePanel({ theme, layout, host, workspaceId }: PluginWorkspac
               {fast ? (
                 <FastScreen
                   // remounted when touch is set up: its handlers are made once
-                  key={phone ? `${device.id}:${team}` : device.id}
-                  touch={phone ? (team ? "whole" : "off") : "live"}
+                  key={phone ? `${device.id}:${team}:${device.link}` : device.id}
+                  touch={phone && !device.link ? (team ? "whole" : "off") : "live"}
                   theme={theme}
                   hostId={host.id}
                   deviceId={device.id}
@@ -221,9 +223,20 @@ function AgentTools({ theme, hostId, device }: { theme: PluginTheme; hostId: str
 
 /**
  * Touch on a physical iPhone goes through agent-device's test runner, signed with the user's Apple
- * developer team and installed on the phone. Off until they give the team here.
+ * developer team and installed on the phone. Off until they give the team here. A phone on the live
+ * route (`link`) takes touch without it; there the team is only for agents' tools.
  */
-function PhoneTouch({ theme, hostId, team }: { theme: PluginTheme; hostId: string; team: string }) {
+function PhoneTouch({
+  theme,
+  hostId,
+  team,
+  link,
+}: {
+  theme: PluginTheme;
+  hostId: string;
+  team: string;
+  link: boolean;
+}) {
   const save = useRpc(teamRpc);
   const { busy, perform } = useAction(hostId);
   const [asking, setAsking] = useState(false);
@@ -237,30 +250,45 @@ function PhoneTouch({ theme, hostId, team }: { theme: PluginTheme; hostId: strin
     <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
       <Icon name="Pointer" size={14} color={c.foregroundMuted} />
       <Text style={{ color: c.foregroundMuted, fontSize: 12, flex: 1, minWidth: 160 }}>
-        {team
-          ? "Taps and swipes reach the iPhone after you let go, about a second each."
-          : "Watch only: touch isn't set up for iPhones."}
+        {link
+          ? "Touch is live. A Team ID is only needed for agent tools."
+          : team
+            ? "Taps and swipes reach the iPhone after you let go, about a second each."
+            : "Watch only: touch isn't set up for iPhones."}
       </Text>
       {team ? (
-        <Button theme={theme} label="Turn off" disabled={busy} onPress={() => void set("")} />
+        <Button
+          theme={theme}
+          label={link ? "Remove Team ID" : "Turn off"}
+          disabled={busy}
+          onPress={() => void set("")}
+        />
       ) : (
-        <Button theme={theme} icon="Pointer" label="Set up touch" onPress={() => setAsking(true)} />
+        <Button
+          theme={theme}
+          icon="Pointer"
+          label={link ? "Add Team ID" : "Set up touch"}
+          onPress={() => setAsking(true)}
+        />
       )}
       <Modal
-        title="Control the iPhone from here?"
+        title={link ? "Let agents drive the iPhone?" : "Control the iPhone from here?"}
         open={asking}
         onOpenChange={(open) => !open && !busy && setAsking(false)}
       >
         <Modal.Content>
           <Text style={{ color: c.foreground, lineHeight: 20 }}>
-            On your first tap, agent-device builds its test runner app with Xcode, signs it with your Apple
-            developer team and installs it on the iPhone. That registers an app ID in the team and takes about
-            half a minute. Nothing is downloaded.
+            {link ? "For agents' tools" : "On your first tap"}, agent-device builds its test runner app with
+            Xcode, signs it with your Apple developer team and installs it on the iPhone. That registers an
+            app ID in the team and takes about half a minute. Nothing is downloaded.
           </Text>
           <Text style={{ color: c.foregroundMuted, lineHeight: 20 }}>
-            The iPhone must be on a cable, unlocked and in portrait, with Developer Mode on. If this Mac asks
-            for it, run "sudo DevToolsSecurity -enable" in Terminal once. Turning this off stops touch; the
-            runner app stays on the phone.
+            {link
+              ? "The iPhone must be unlocked, with Developer Mode on."
+              : "The iPhone must be on a cable, unlocked and in portrait, with Developer Mode on."}{" "}
+            If this Mac asks for it, run "sudo DevToolsSecurity -enable" in Terminal once.{" "}
+            {link ? "Removing the Team ID stops agents' tools" : "Turning this off stops touch"}; the runner
+            app stays on the phone.
           </Text>
           <TextInput
             value={text}
@@ -283,7 +311,7 @@ function PhoneTouch({ theme, hostId, team }: { theme: PluginTheme; hostId: strin
             <Button
               theme={theme}
               primary
-              label="Allow touch"
+              label={link ? "Save Team ID" : "Allow touch"}
               disabled={!valid || busy}
               onPress={() => void set(text)}
             />

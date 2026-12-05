@@ -28,6 +28,7 @@ import {
   phoneWatch,
   stopPhones,
 } from "./server/phone";
+import { isLink, linkInput } from "./server/phone-link";
 import {
   startPhoneRecording,
   startRecording,
@@ -488,6 +489,13 @@ export default function contribute(server: PluginServerContext) {
       await ready;
       held(deviceId);
       const udid = deviceId.slice(4);
+      if (isLink(udid) && input.kind === "touch") {
+        await linkInput(udid, input);
+        return { ok: true as const };
+      }
+      // a panel that hasn't heard yet that this phone's touch is live
+      if (isLink(udid) && (input.kind === "tap" || input.kind === "swipe"))
+        throw new Error("Touch is live now: try again");
       // touch installs a signed runner app on the phone: only once the user gave their team for it
       const signer = team();
       if (!signer) throw new Error("Set up touch for this iPhone first");

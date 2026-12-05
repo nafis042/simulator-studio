@@ -37,6 +37,8 @@ const device = z.object({
   agentTools: z.boolean(),
   // why the last boot failed, until the next attempt
   error: z.string().nullable(),
+  // an iPhone on the live route (iOS 27+): touch follows the pointer and needs no team
+  link: z.boolean().optional(),
 });
 export type Device = z.infer<typeof device>;
 

@@ -53,7 +53,7 @@ export function FastScreen({
   deviceId: string;
   workspaceId: string;
   annotating: boolean;
-  // a real iPhone takes whole gestures, about a second each ("whole"), or none until touch is set up
+  // an iPhone on the cable route takes whole gestures, about a second each ("whole"), or none until touch is set up
   touch?: "live" | "whole" | "off";
   onShape(landscape: boolean): void;
   onDone(): void;
